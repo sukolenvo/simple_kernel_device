@@ -1,0 +1,16 @@
+*.cmd
+*.o
+modules.order
+linux-7.0.0
+rust-project.json
+build
+.vscode
+a.out
+*.ko
+*.mod
+*.mod.c
+main
+test_poll
+test_fasync
+*.symvers
+buf
