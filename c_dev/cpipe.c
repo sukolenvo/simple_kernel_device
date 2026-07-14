@@ -1,10 +1,12 @@
 #include <linux/init.h>
+#include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/semaphore.h>
 #include <linux/delay.h>
 #include <linux/poll.h>
 #include "cpipe.h"
+#include "cbus.h"
 
 struct ya_pipe {
     char *buffer, *buffer_end, *read_pos, *write_pos;
@@ -166,6 +168,7 @@ static int ya_pipe_release(struct inode* f_node, struct file *f) {
 }
 
 static struct file_operations ya_pipe_fops = {
+    .owner = THIS_MODULE,
     .read = ya_pipe_read,
     .write = ya_pipe_write,
     .open = ya_pipe_open,
@@ -174,71 +177,100 @@ static struct file_operations ya_pipe_fops = {
     .fasync = ya_pipe_fasync,
 };
 
-static struct ya_pipe **devs = NULL;
+static struct ya_pipe_state {
+    bool driver_registered;
+    bool device_registered;
+};
+
+static struct ya_pipe_state state = {};
+
+static int ya_pipe_probe(struct cbus_device *dev) {
+    int err = 0;
+    struct ya_pipe *pipe_dev = kmalloc(sizeof(struct ya_pipe), GFP_KERNEL);
+    if (!pipe_dev) {
+        pr_alert("Failed to allocate memory for pipe device\n");
+        return -ENOMEM;
+    }
+    memset(pipe_dev, 0, sizeof(struct ya_pipe));
+    sema_init(&pipe_dev->lock, 1);
+    init_waitqueue_head(&pipe_dev->read_q);
+    init_waitqueue_head(&pipe_dev->write_q);
+    size_t buffer_size = 100;
+    pipe_dev->buffer = kmalloc(buffer_size, GFP_KERNEL);
+    if (!pipe_dev->buffer) {
+        kfree(pipe_dev);
+        return -ENOMEM;
+    }
+    pipe_dev->buffer_end = pipe_dev->buffer + buffer_size;
+    pipe_dev->read_pos = pipe_dev->write_pos = pipe_dev->buffer;
+    pipe_dev->raw_dev.minor = MISC_DYNAMIC_MINOR;
+    pipe_dev->raw_dev.name = "cpipe";
+    pipe_dev->raw_dev.fops = &ya_pipe_fops;
+    pipe_dev->raw_dev.parent = &dev->kdev;
+
+    err = misc_register(&pipe_dev->raw_dev);
+    if (err) {
+        kfree(pipe_dev->buffer);
+        kfree(pipe_dev);
+        return -EINVAL;
+    }
+    dev_set_drvdata(&dev->kdev, pipe_dev);
+    return 0;
+}
+
+static int ya_pipe_remove(struct cbus_device *dev) {
+    struct ya_pipe *pipe_dev = dev_get_drvdata(&dev->kdev);
+    if (pipe_dev) {
+        wake_up_all(&pipe_dev->read_q);
+        wake_up_all(&pipe_dev->write_q);
+        while (waitqueue_active(&pipe_dev->read_q)) {
+            msleep(1);
+        }
+        while (waitqueue_active(&pipe_dev->write_q)) {
+            msleep(1);
+        }
+        kfree(pipe_dev->buffer);
+        misc_deregister(&pipe_dev->raw_dev);
+        kfree(pipe_dev);
+        dev_set_drvdata(&dev->kdev, NULL);
+    }
+    return 0;
+}
+
+static struct cbus_driver driver = {
+    .name = "cpipe",
+    .module = THIS_MODULE,
+    .probe = &ya_pipe_probe,
+    .remove = &ya_pipe_remove,
+};
+
+static struct cbus_device cbus_device = {
+    .type = "cpipe",
+};
 
 void ya_pipe_cleanup(void) {
-    if (devs) {
-        if (devs[0]) {
-            wake_up_all(&devs[0]->read_q);
-            wake_up_all(&devs[0]->write_q);
-            while (waitqueue_active(&devs[0]->read_q)) {
-                msleep(1);
-            }
-            while (waitqueue_active(&devs[0]->write_q)) {
-                msleep(1);
-            }
-            if (devs[0]->buffer) {
-                kfree(devs[0]->buffer);
-                devs[0]->buffer = NULL;
-            }
-            if (devs[0]->raw_dev.this_device) {
-                misc_deregister(&devs[0]->raw_dev);
-                memset(&devs[0]->raw_dev, 0, sizeof(struct miscdevice));
-            }
-            kfree(devs[0]);
-            devs[0] = NULL;
-        }
-        kfree(devs);
-        devs = NULL;
+    if (state.device_registered) {
+        unregister_cbus_device(&cbus_device);
+        state.device_registered = false;
+    }
+    if (state.driver_registered) {
+        unregister_cbus_driver(&driver);
+        state.driver_registered = false;
     }
 }
 
-int __init ya_pipe_init(struct module *this_module) {
-    int err = 0;
-    ya_pipe_fops.owner = this_module;
-    devs = kmalloc(sizeof(struct ya_pipe *), GFP_KERNEL);
-    if (!devs) {
-        err = -ENOMEM;
-        goto out;
-    }
-    memset(devs, 0, sizeof(struct ya_pipe *));
-    devs[0] = kmalloc(sizeof(struct ya_pipe), GFP_KERNEL);
-    if (!devs[0]) {
-        err = -ENOMEM;
-        goto out;
-    }
-    memset(devs[0], 0, sizeof(struct ya_pipe));
-    sema_init(&devs[0]->lock, 1);
-    init_waitqueue_head(&devs[0]->read_q);
-    init_waitqueue_head(&devs[0]->write_q);
-    size_t buffer_size = 100;
-    devs[0]->buffer = kmalloc(buffer_size, GFP_KERNEL);
-    if (!devs[0]->buffer) {
-        err = -ENOMEM;
-        goto out;
-    }
-    devs[0]->buffer_end = devs[0]->buffer + buffer_size;
-    devs[0]->read_pos = devs[0]->write_pos = devs[0]->buffer;
-    devs[0]->raw_dev.minor = MISC_DYNAMIC_MINOR;
-    devs[0]->raw_dev.name = "cpipe";
-    devs[0]->raw_dev.fops = &ya_pipe_fops;
-
-    err = misc_register(&devs[0]->raw_dev);
+int ya_pipe_init(void) {
+    int err = register_cbus_driver(&driver);
     if (err) {
-        goto out;
+        pr_alert("Failed to register pipe driver %d\n", err);
+        return err;
     }
-    return 0;
-    out:
-      ya_pipe_cleanup();
-      return err;
+    err = register_cbus_device(&cbus_device);
+    if (err) {
+        pr_alert("Failed to register pipe cbus device %d\n", err);
+        ya_pipe_cleanup();
+        return err;
+    }
+    state.device_registered = true;
+    return err;
 }

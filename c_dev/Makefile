@@ -1,5 +1,5 @@
 obj-m += cskull_mod.o
-cskull_mod-y := cskull.o cpipe.o
+cskull_mod-y := cskull.o cpipe.o cbus.o
 
 all:
 	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules

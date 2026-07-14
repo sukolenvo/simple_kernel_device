@@ -3,7 +3,8 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/fs.h>
-#include <linux/cdev.h>
+#include <linux/miscdevice.h>
+#include <linux/device.h>
 #include <linux/slab.h>
 #include <linux/semaphore.h>
 #include <linux/proc_fs.h>
@@ -11,14 +12,11 @@
 #include <asm/uaccess.h>
 #include "dev_ioctl.h"
 #include "cpipe.h"
+#include "cbus.h"
 
 
-static const int dev_count = 4;
 static const int quantum = 128;
 static const int qset = 4;
-
-static int dev_major = 0;
-module_param(dev_major, int, S_IRUGO);
 
 struct scull_qset {
   void **data;
@@ -29,7 +27,7 @@ struct scull_dev {
   unsigned long size;
   struct semaphore lock;
   struct scull_qset *data;
-  struct cdev cdev;
+  struct miscdevice miscdev;
 };
 
 
@@ -188,8 +186,8 @@ static void scull_trim(struct scull_dev *dev)
 
 static int scull_open(struct inode *file_node, struct file* f)
 {
-  struct scull_dev *dev;
-  dev = container_of(file_node->i_cdev, struct scull_dev, cdev);
+  struct miscdevice *raw_dev = f->private_data;
+  struct scull_dev *dev = container_of(raw_dev, struct scull_dev, miscdev);
   f->private_data = dev;
   if (f->f_flags & O_TRUNC) {
     if (down_interruptible(&dev->lock)) {
@@ -237,85 +235,29 @@ struct file_operations fops = {
   .unlocked_ioctl = ya_ioctl,
 };
 
-static int scull_setup_cdev(struct scull_dev *dev, dev_t dev_base, int index)
-{
-  int err, devno = MKDEV(MAJOR(dev_base), index);
-  cdev_init(&dev->cdev, &fops);
-  dev->cdev.owner = THIS_MODULE;
-  dev->cdev.ops = &fops;
-  err = cdev_add(&dev->cdev, devno, 1);
-  if (err)
-    pr_alert("Error %d adding device %d", err, index);
-  return err;
-}
-
-static struct scull_dev **devs = NULL;
-static dev_t dev_no = 0;
 static struct proc_dir_entry* proc_entry = NULL;
-
-static void scull_cleanup(void) {
-  if (devs) {
-    for (int i = 0; i < dev_count; ++i) {
-      if (devs[i]) {
-        cdev_del(&devs[i]->cdev);
-        kfree(devs[i]);
-        devs[i] = NULL;
-      }
-    }
-    kfree(devs);
-    devs = NULL;
-  }
-  if (dev_no) {
-    unregister_chrdev_region(dev_no, dev_count);
-    dev_no = 0;
-  }
-  if (proc_entry) {
-    remove_proc_entry("cskull", proc_entry);
-    proc_entry = NULL;
-  }
-  ya_pipe_cleanup();
-}
 
 static void *scull_seq_start(struct seq_file *s, loff_t *pos)
 {
-  if (*pos >= dev_count) {
+  if (*pos >= 10) {
     return NULL;
   }
-  return devs + *pos;
+  return (void *) *pos + 1;
 }
 
 static void *scull_seq_next(struct seq_file *s, void *data, loff_t *pos)
 {
   (*pos)++;
-  if (*pos >= dev_count) {
+  if (*pos >= 10) {
     return NULL;
   }
-  return devs + *pos;
+  return (void *) *pos;
 }
 
 static void scull_seq_stop(struct seq_file *s, void *data) {}
 
 static int scull_seq_show(struct seq_file *s, void *data) {
-  struct scull_dev *dev = *(struct scull_dev **) data;
-  struct scull_qset *it;
-  int i;
-
-  if (down_interruptible(&dev->lock)) {
-    return -ERESTARTSYS;
-  }
-  seq_printf(s, "\nDevice %i: size %li\n", (int) ((struct scull_dev **)data - devs), dev->size);
-  for (it = dev->data; it; it = it->next) {
-    seq_printf(s, " node at %p, data at %p\n", it, it->data);
-    if (it->data && !it->next) {
-      for (i = 0; i < qset; ++i) {
-        if (it->data[i]) {
-          seq_printf(s, "    %4i: %8p\n", i, it->data[i]);
-        }
-      }
-    }
-  }
-
-  up(&dev->lock);
+  seq_printf(s, "Item %d\n", *(int *)data);
   return 0;
 }
 
@@ -326,59 +268,191 @@ static struct seq_operations scull_seq_ops = {
   .show = scull_seq_show
 };
 
+static void cskull_free(struct scull_dev *dev) {
+  if (dev->miscdev.this_device) {
+    misc_deregister(&dev->miscdev);
+    memset(&dev->miscdev, 0, sizeof(struct miscdevice));
+  }
+  kfree(dev);
+}
+
+
+static int cskull_probe(struct cbus_device *cbus_dev) {
+  int err = 0;
+  struct scull_dev *cdev = kmalloc(sizeof(struct scull_dev), GFP_KERNEL);
+  if (!cdev) {
+    pr_alert("Failed to allocate cskull device\n");
+    return -ENOMEM;
+  }
+  memset(cdev, 0, sizeof(struct scull_dev));
+  sema_init(&cdev->lock, 1);
+  
+  cdev->miscdev.minor = MISC_DYNAMIC_MINOR;
+  cdev->miscdev.name = dev_name(&cbus_dev->kdev);
+  cdev->miscdev.fops = &fops;
+  cdev->miscdev.parent = &cbus_dev->kdev;
+  err = misc_register(&cdev->miscdev);
+  if (err) {
+    pr_alert("Error %d adding cskull miscdevice\n", err);
+    goto cleanup;
+  }
+  dev_set_drvdata(&cbus_dev->kdev, cdev);
+  return 0;
+  cleanup:
+    cskull_free(cdev);
+    return -EINVAL;
+}
+
+
+static int cskull_remove(struct cbus_device *dev) {
+  struct scull_dev *cdev = dev_get_drvdata(&dev->kdev);
+  if (cdev) {
+    cskull_free(cdev);
+    dev_set_drvdata(&dev->kdev, NULL);
+  }
+  return 0;
+}
+
+static struct cbus_driver driver = {
+  .name = "cskull",
+  .module = THIS_MODULE,
+  .probe = &cskull_probe,
+  .remove = &cskull_remove,
+};
+
+static int dev_count = 4;
+static struct cbus_device **cbus_devs = NULL;
+
+static struct cskull_state {
+  bool driver_registered;
+};
+
+static struct cskull_state state = {};
+
+static ssize_t mem_layout_show(struct device *raw_dev, struct device_attribute *, char *buf) {
+  struct scull_dev *dev = dev_get_drvdata(raw_dev);
+  if (!dev) {
+    return 0;
+  }
+  struct scull_qset *it;
+  int i;
+  ssize_t len = 0;
+
+  if (down_interruptible(&dev->lock)) {
+    return -ERESTARTSYS;
+  }
+  len += snprintf(buf + len, PAGE_SIZE - len, "\nDevice size %li\n", dev->size);
+  for (it = dev->data; it; it = it->next) {
+    len += snprintf(buf + len, PAGE_SIZE - len, " node at %p, data at %p\n", it, it->data);
+    if (it->data && !it->next) {
+      for (i = 0; i < qset; ++i) {
+        if (it->data[i]) {
+          len += snprintf(buf + len, PAGE_SIZE - len, "    %4i: %8p\n", i, it->data[i]);
+        }
+      }
+    }
+  }
+
+  up(&dev->lock);
+  return len;
+}
+
+DEVICE_ATTR_ADMIN_RO(mem_layout);
+
+static void cskull_cleanup(void) {
+
+  if (proc_entry) {
+      remove_proc_entry("cskull", NULL);
+      proc_entry = NULL;
+  }
+
+  if (cbus_devs) {
+    for (int i = 0; i < dev_count; ++i) {
+      if (cbus_devs[i]) {
+        device_remove_file(&cbus_devs[i]->kdev, &dev_attr_mem_layout);
+        device_remove_file(&cbus_devs[i]->kdev, &dev_attr_mem_layout); // file registration may fail - remove it twice to ensure operation is safe to run when not registered
+        unregister_cbus_device(cbus_devs[i]);
+        kfree(cbus_devs[i]);
+        cbus_devs[i] = NULL;
+      }
+    }
+    kfree(cbus_devs);
+    cbus_devs = NULL;
+  }
+  if (state.driver_registered) {
+    unregister_cbus_driver(&driver);
+    state.driver_registered = false;
+  }
+  ya_pipe_cleanup();
+  cbus_release();    
+}
+
+static int cskull_init(void) {
+  int err = register_cbus_driver(&driver);
+  if (err) {
+    pr_alert("Failed to register cskull driver %d\n", err);
+    return err;
+  }
+  state.driver_registered = true;
+  cbus_devs = kmalloc(dev_count * sizeof(struct cbus_device *), GFP_KERNEL);
+  if (!cbus_devs) {
+    pr_alert("Failed to allocate cskull devices\n");
+    return -ENOMEM;
+  }
+  memset(cbus_devs, 0, dev_count * sizeof(struct cbus_device*));
+  for (int i = 0; i < dev_count; ++i) {
+    cbus_devs[i] = kmalloc(sizeof(struct cbus_device), GFP_KERNEL);
+    if (!cbus_devs[i]) {
+      pr_alert("Failed to allocate cskull device\n");
+      return -ENOMEM;
+    }
+    memset(cbus_devs[i], 0, sizeof(struct cbus_device));
+    cbus_devs[i]->type = "cskull";
+    err = register_cbus_device(cbus_devs[i]);
+    if (err) {
+      pr_alert("Failed to register cskull cbus device %d \n", err);
+      kfree(cbus_devs[i]);
+      cbus_devs[i] = NULL;
+      return err;
+    }
+    int result = device_create_file(&cbus_devs[i]->kdev, &dev_attr_mem_layout);
+    if (result != 0) {
+      pr_warn("Failed to create cskull device attribute %d\n", result);
+    }
+  }
+  return 0;
+}
 
 static int __init sample_init(void)
 {
   pr_alert("cskull init\n");
-  ya_pipe_init(THIS_MODULE);
-  int err = 0, i;
-  if (dev_major) {
-    dev_t dev_request = MKDEV(dev_major, 0);
-    err = register_chrdev_region(dev_request, dev_count, "cskull");
-    if (!err) {
-      dev_no = dev_request;
-    }
-  } else {
-    err = alloc_chrdev_region(&dev_no, 0, dev_count, "cskull");
-  }
+  int err = 0;
+  err = cbus_register();
   if (err) {
     goto out;
   }
-  pr_alert("Registered device number %d\n", MAJOR(dev_no));
-  devs = kmalloc(dev_count * sizeof(struct scull_dev*), GFP_KERNEL);
-  if (!devs) {
-    err = -ENOMEM;
+  err = ya_pipe_init();
+  if (err) {
     goto out;
   }
-  memset(devs, 0, dev_count * sizeof(struct scull_dev*));
-  for (i = 0; i < dev_count; ++i) {
-    struct scull_dev *dev = kmalloc(sizeof(struct scull_dev), GFP_KERNEL);
-    if (!dev) {
-      err = -ENOMEM;
-      goto out;
-    }
-    memset(dev, 0, sizeof(struct scull_dev));
-    sema_init(&dev->lock, 1);
-    err = scull_setup_cdev(dev, dev_no, i);
-    if (err) {
-      goto out;
-    }
-    devs[i] = dev;
+  err = cskull_init();
+  if (err) {
+    goto out;
   }
+
   proc_entry = proc_create_seq("cskull", 0, NULL, &scull_seq_ops);
 
   return 0;
 
   out:
-    scull_cleanup();
+    cskull_cleanup();
     return err;
 }
 
 static void __exit sample_exit(void)
 {
   pr_alert("cskull exit\n");
-  scull_cleanup();
-
+  cskull_cleanup();
 }
 
 module_init(sample_init);
