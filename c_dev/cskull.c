@@ -10,12 +10,14 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <asm/uaccess.h>
+#include <linux/mm.h>
+#include <linux/uio.h>
 #include "dev_ioctl.h"
 #include "cpipe.h"
 #include "cbus.h"
 
 
-static const int quantum = 128;
+static const int quantum = PAGE_SIZE;
 static const int qset = 4;
 
 struct scull_qset {
@@ -43,6 +45,7 @@ static struct scull_qset* scull_follow(struct scull_dev *dev, int i)
 
 static ssize_t scull_read(struct file *f, char __user *buffer, size_t count, loff_t *f_pos)
 {
+  pr_alert("Performing plan read()\n");
   struct scull_dev *dev = f->private_data;
   struct scull_qset *curr;
   int itemsize = quantum * qset;
@@ -136,12 +139,12 @@ static ssize_t scull_write(struct file *f, const char __user *buffer, size_t cou
   chunk_idx = (*f_pos % setsize) / quantum;
 
   if (!curr->data[chunk_idx]) {
-    curr->data[chunk_idx] = kmalloc(quantum, GFP_KERNEL);
-    if (!curr->data[chunk_idx]) {
+    struct page* page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    if (!page) {
       retval = -ENOMEM;
       goto out;
     }
-    memset(curr->data[chunk_idx], 0, quantum);
+    curr->data[chunk_idx] = page_to_virt(page);
   }
 
   chunk_pos = *f_pos % quantum;
@@ -173,7 +176,7 @@ static void scull_trim(struct scull_dev *dev)
   {
     if (curr->data) {
       for (i = 0; i < qset; ++i) 
-        kfree(curr->data[i]);
+        free_page((unsigned long) curr->data[i]);
       kfree(curr->data);
       curr->data = NULL;
     }
@@ -225,6 +228,169 @@ static loff_t scull_llseek(struct file *f, loff_t f_pos, int whence)
   return pos;
 }
 
+
+static vm_fault_t scull_mmap_fault(struct vm_fault *vmf) {
+  unsigned long start = vmf->pgoff << PAGE_SHIFT + vmf->address - vmf->vma->vm_start;
+  struct scull_dev *dev = vmf->vma->vm_private_data;
+
+  down(&dev->lock);
+  if (start >= dev->size) {
+    up(&dev->lock);
+    return VM_FAULT_NOPAGE | VM_FAULT_SIGBUS;
+  }
+
+  struct scull_qset *it = dev->data;
+  unsigned long pos = start / (quantum * qset);
+  while (pos > 0) {
+    if (it) {
+      it = it->next;
+    }
+  }
+
+  int qset_pos = start / quantum % qset;
+
+  if (it && it ->data && it->data[qset_pos]) {
+    struct page *page = virt_to_page(it->data[qset_pos]);
+    if (page) {
+      get_page(page);
+      vmf->page = page;
+      up(&dev->lock);
+      return 0;
+    }
+  }
+
+  up(&dev->lock);
+  return VM_FAULT_NOPAGE | VM_FAULT_SIGBUS;
+}
+
+static struct vm_operations_struct mmap_ops = {
+  .fault = &scull_mmap_fault,
+};
+
+static int scull_mmap(struct file *f, struct vm_area_struct *vmas) {
+  vmas->vm_ops = &mmap_ops;
+  vmas->vm_private_data = f->private_data;
+  vm_flags_set(vmas, VM_DONTEXPAND);
+  return 0;
+}
+
+static struct scull_aio_work {
+  struct work_struct executor;
+  struct kiocb *iocb;
+  int count;
+  struct iov_iter iov;
+};
+
+static void scull_do_read_iter_async(struct work_struct *executor) {
+  pr_alert("Performing async AIO read\n");
+  struct scull_aio_work *work = container_of(executor, struct scull_aio_work, executor);
+  struct scull_dev *dev = work->iocb->ki_filp->private_data;
+  size_t count = iov_iter_count(&work->iov);
+  struct scull_qset *curr;
+  int itemsize = quantum * qset;
+  int item, s_pos, q_pos, rest;
+
+  down(&dev->lock);
+    loff_t pos = work->iocb->ki_pos;
+    if (pos >= dev->size) {
+      up(&dev->lock);
+      work->iocb->ki_complete(work->iocb, 0);
+      return;
+    }
+    if (pos + count > dev->size) {
+      count = dev->size - pos;
+    }
+
+    item = (long) pos / itemsize;
+    rest = (long) pos % itemsize;
+    s_pos = rest / quantum;
+    q_pos = rest % quantum;
+    curr = scull_follow(dev, item);
+
+    if (curr == NULL || !curr->data || !curr->data[s_pos]) {
+      up(&dev->lock);
+      return;
+    }
+
+    if (count > quantum - q_pos) {
+      count = quantum - q_pos;
+    }
+
+    size_t copied = copy_to_iter(curr->data[s_pos], count, &work->iov);
+    work->iocb->ki_pos += copied;
+    work->iocb->ki_complete(work->iocb, copied);
+    up(&dev->lock);
+    kfree(executor);
+    pr_alert("Completed async AIO read\n");
+}
+
+static ssize_t scull_read_iter(struct kiocb *iocb, struct iov_iter *iov) {
+  size_t count = iov_iter_count(iov);
+  struct scull_qset *curr;
+  struct scull_aio_work *aio_work;
+  struct scull_dev *dev = iocb->ki_filp->private_data;
+  int itemsize = quantum * qset;
+  int item, s_pos, q_pos, rest;
+  pr_alert("Received AIO request to read %d bytes\n", count);
+
+  if (count == 0) {
+    return -EINVAL;
+  }
+
+  if (down_interruptible(&dev->lock)) {
+    return -ERESTARTSYS;
+  }
+
+  if (is_sync_kiocb(iocb)) {
+    pr_alert("Performing synchronous AIO read\n");
+    loff_t pos = iocb->ki_pos;
+    if (pos >= dev->size) {
+      up(&dev->lock);
+      return 0;
+    }
+    if (pos + count > dev->size) {
+      count = dev->size - pos;
+    }
+
+    item = (long) pos / itemsize;
+    rest = (long) pos % itemsize;
+    s_pos = rest / quantum;
+    q_pos = rest % quantum;
+    curr = scull_follow(dev, item);
+
+    if (curr == NULL || !curr->data || !curr->data[s_pos]) {
+      up(&dev->lock);
+      return 0;
+    }
+
+    if (count > quantum - q_pos) {
+      count = quantum - q_pos;
+    }
+
+    size_t copied = copy_to_iter(curr->data[s_pos], count, iov);
+    iocb->ki_pos += copied;
+    up(&dev->lock);
+    return copied;
+  }
+  up(&dev->lock);
+
+  aio_work = kzalloc(sizeof(struct scull_aio_work), GFP_KERNEL);
+  if (!aio_work) {
+    return -ENOMEM;
+  }
+
+  aio_work->iocb = iocb;
+  aio_work->count = count;
+  aio_work->iov = *iov;
+  INIT_WORK(&aio_work->executor, scull_do_read_iter_async);
+  schedule_work(&aio_work->executor);
+  return -EIOCBQUEUED;
+}
+
+static ssize_t scull_write_iter(struct kiocb *kiocb, struct iov_iter *iov) {
+  return 0;
+}
+
 struct file_operations fops = {
   .owner = THIS_MODULE,
   .llseek = scull_llseek,
@@ -233,6 +399,9 @@ struct file_operations fops = {
   .open = scull_open,
   .release = scull_release,
   .unlocked_ioctl = ya_ioctl,
+  .mmap = scull_mmap,
+  .read_iter = scull_read_iter,
+  // .write_iter = scull_write_iter,
 };
 
 static struct proc_dir_entry* proc_entry = NULL;
@@ -273,9 +442,9 @@ static void cskull_free(struct scull_dev *dev) {
     misc_deregister(&dev->miscdev);
     memset(&dev->miscdev, 0, sizeof(struct miscdevice));
   }
+  scull_trim(dev);
   kfree(dev);
 }
-
 
 static int cskull_probe(struct cbus_device *cbus_dev) {
   int err = 0;

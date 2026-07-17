@@ -8,7 +8,7 @@ All devices are also written using Rust kernel api (if available) with fallback 
 
 ### Contents
 
-* Simple device (/dev/cskull, /dev/rskull) based on SCULL (Simple Kernel Utility for Loading Localities). Data is stored in dynamically allocated linked list, supports [llseek](https://man7.org/linux/man-pages/man2/_llseek.2.html) and [IOCTL](https://man7.org/linux/man-pages/man2/ioctl.2.html);
+* Char device (/dev/cskull, /dev/rskull) with data buffe (dynamically allocated linked list), supports [llseek](https://man7.org/linux/man-pages/man2/_llseek.2.html), [IOCTL](https://man7.org/linux/man-pages/man2/ioctl.2.html), [mmap](https://man7.org/linux/man-pages/man2/mmap.2.html) and [AIO read](https://man7.org/linux/man-pages/man2/io_setup.2.html);
 * Proc endpoint (/proc/cskull, /proc/rskull) that prints state of the device storage;
 * Pipe device (/dev/cpipe, /dev/rpipe) with support for Blocking and Non-Blocking read/writes, [fasync()](https://man7.org/linux/man-pages/man2/fsync.2.html) notifications, [poll()](https://man7.org/linux/man-pages/man2/poll.2.html)
 * New bus type (cbus) with root hub. All device and drivers belong to the hub (cskull devices have custom attribute mem_layout):

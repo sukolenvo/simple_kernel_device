@@ -3,8 +3,13 @@ mod rpipe;
 use core::marker::PhantomData;
 
 use kernel::{
-    bindings, device::Device, ffi, fs::{File, Kiocb, file::flags::{O_APPEND, O_TRUNC}}, ioctl::_IOW, iov::{IovIterDest, IovIterSource}, miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration}, new_mutex, num::TryIntoBounded, prelude::*, seq_file::{SeqFile, seq_print}, sync::Mutex, types::{ARef, Opaque}, uapi::*,
-    uaccess::*, ioctl::*
+    bindings, device::Device, ffi,
+    fs::{File, Kiocb, file::flags::{O_APPEND, O_TRUNC}}, 
+    ioctl::_IOW, iov::{IovIterDest, IovIterSource}, 
+    miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration}, 
+    new_mutex, num::TryIntoBounded, prelude::*, seq_file::{SeqFile, seq_print}, 
+    sync::{Mutex, Arc}, types::{ARef, Opaque}, uapi::*,
+    uaccess::*, ioctl::*, workqueue::*,
 };
 use crate::proc::*;
 use crate::rpipe::*;
@@ -299,32 +304,22 @@ impl MiscDevice for MyDevice {
     }
 
     fn read_iter(mut kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterDest<'_>) -> Result<usize> {
-        let data = GLOBAL_STATE.lock();
-        if data.node.is_none() {
-            return Ok(0);
+        let is_sync_kiocb =  unsafe { (*kiocb.as_raw()).ki_complete.is_none() };
+        if is_sync_kiocb {
+            pr_alert!("Performing sync AIO read\n");
+            return aio_read_sync(&mut kiocb, iov);
         }
-        if kiocb.ki_pos() >= data.size.try_into()? {
-            return Ok(0);
-        }
-        let data_pos: usize = (kiocb.ki_pos() as usize) / (QUANTUM * QSET);
-        let mut node = data.node.as_ref().unwrap();
-        for _ in 0..data_pos {
-            if let Some(next) = &node.next {
-                node = next;
-            }
-        }
-
-        let chunk_pos = ((kiocb.ki_pos() as usize) % (QUANTUM * QSET)) / QUANTUM;
-
-        let offset:usize = kiocb.ki_pos() as usize % QUANTUM;
-
-        let buffer_remain:usize = data.size - kiocb.ki_pos() as usize;
-
-        let chunk: &KVec<u8> = &node.buffer[chunk_pos];
-        
-        let count = iov.copy_to_iter(&chunk[offset..core::cmp::min(buffer_remain + offset, QUANTUM)]);
-        *kiocb.ki_pos_mut() = i64::try_from(count)? + kiocb.ki_pos();
-        Ok(count)
+        let work = Arc::try_pin_init(
+            try_pin_init!(
+                AioWork {
+                    kiocb: kiocb.as_raw(),
+                    iov: iov.as_raw(),
+                    work <- new_work!("AioWork::work"),
+                }
+            ), GFP_KERNEL
+        )?;
+        let _ = kernel::workqueue::system().enqueue(work);
+        Err(kernel::error::code::EIOCBQUEUED)
     }
 
     fn write_iter(mut kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterSource<'_>) -> Result<usize> {
@@ -372,5 +367,89 @@ impl MiscDevice for MyDevice {
 
         *kiocb.ki_pos_mut() = TryInto::<i64>::try_into(pos + count)?;
         Ok(count)
+    }
+}
+
+fn aio_read_sync(kiocb: &mut Kiocb<'_, Pin<KBox<MyDevice>>>, iov: &mut IovIterDest<'_>) -> Result<usize> {
+    let data = GLOBAL_STATE.lock();
+    if data.node.is_none() {
+        return Ok(0);
+    }
+    if kiocb.ki_pos() >= data.size.try_into()? {
+        return Ok(0);
+    }
+    let data_pos: usize = (kiocb.ki_pos() as usize) / (QUANTUM * QSET);
+    let mut node = data.node.as_ref().unwrap();
+    for _ in 0..data_pos {
+        if let Some(next) = &node.next {
+            node = next;
+        }
+    }
+
+    let chunk_pos = ((kiocb.ki_pos() as usize) % (QUANTUM * QSET)) / QUANTUM;
+
+    let offset:usize = kiocb.ki_pos() as usize % QUANTUM;
+
+    let buffer_remain:usize = data.size - kiocb.ki_pos() as usize;
+
+    let chunk: &KVec<u8> = &node.buffer[chunk_pos];
+            
+    let count = iov.copy_to_iter(&chunk[offset..core::cmp::min(buffer_remain + offset, QUANTUM)]);
+    *kiocb.ki_pos_mut() = i64::try_from(count)? + kiocb.ki_pos();
+    return Ok(count);
+}
+
+#[pin_data]
+struct AioWork {
+    kiocb: *mut bindings::kiocb,
+    iov: *mut bindings::iov_iter,
+    #[pin]
+    work: Work<AioWork>,
+}
+
+unsafe impl Send for AioWork {}
+unsafe impl Sync for AioWork {}
+
+impl_has_work! {
+    impl HasWork<Self> for AioWork { self.work }
+}
+
+impl WorkItem for AioWork {
+    type Pointer = Arc<AioWork>;
+
+    fn run(this: Arc<AioWork>) {
+        pr_alert!("Performing async AIO read\n");
+        unsafe {
+            let mut kiocb = Kiocb::<'_, Pin<KBox<MyDevice>>>::from_raw(this.kiocb);
+            let iov = IovIterDest::from_raw(this.iov);
+            let mut copied = 0;
+            let requested = iov.len();
+            while copied < requested {
+                let result = aio_read_sync(&mut kiocb, iov);
+                match result {
+                    Ok(size) => {
+                        if size == 0 {
+                            break;
+                        }
+                        copied += size;
+                    }
+                    Err(e) => {
+                        unsafe {
+                            let kiocb_raw = kiocb.as_raw();
+                            if let Some(callback) = (*kiocb_raw).ki_complete {
+                                callback(kiocb_raw, e.to_errno() as isize);
+                                return;
+                            }
+                        };            
+                    }
+                }
+            }
+            unsafe {
+                let kiocb_raw = kiocb.as_raw();
+                if let Some(callback) = (*kiocb_raw).ki_complete {
+                    callback(kiocb_raw, copied as isize);
+                }
+            };
+        }
     }
 }

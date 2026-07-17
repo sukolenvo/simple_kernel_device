@@ -14,3 +14,5 @@ test_poll
 test_fasync
 *.symvers
 buf
+test_aio
+test_mmap
