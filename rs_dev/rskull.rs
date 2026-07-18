@@ -1,5 +1,6 @@
 mod proc;
 mod rpipe;
+mod rblk;
 use core::marker::PhantomData;
 
 use kernel::{
@@ -13,6 +14,7 @@ use kernel::{
 };
 use crate::proc::*;
 use crate::rpipe::*;
+use crate::rblk::*;
 
 module! {
     type: MyRustModule,
@@ -36,6 +38,8 @@ struct MyRustModule {
     _proc: ProcRegistration<MyProcOpertions>,
     #[pin]
     _rpipe: RpipeModule,
+    #[pin]
+    _blk: RblkModule,
 }
 
 impl kernel::InPlaceModule for MyRustModule {
@@ -51,6 +55,7 @@ impl kernel::InPlaceModule for MyRustModule {
             _dev <- MyMiscDeviceRegistration::register(),
             _proc <- ProcRegistration::register(proc_options),
             _rpipe <- RpipeModule::init(),
+            _blk <- RblkModule::register(),
         })
     }
 }

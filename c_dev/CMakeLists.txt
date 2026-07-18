@@ -23,7 +23,7 @@ include_directories(
 add_compile_definitions(__KERNEL__ MODULE)
 
 # 4. Create a dummy executable target so the IDE indexes your source files
-add_executable(vsmod_ide cskull.c cpipe.c cpipe.h cbus.c)
+add_executable(vsmod_ide cskull.c cpipe.c cpipe.h cbus.c cblk.c)
 set_target_properties(vsmod_ide PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 # 5. Define the actual compilation step that hands off the build to Kbuild

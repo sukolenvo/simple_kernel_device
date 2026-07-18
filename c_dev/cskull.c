@@ -15,6 +15,7 @@
 #include "dev_ioctl.h"
 #include "cpipe.h"
 #include "cbus.h"
+#include "cblk.h"
 
 
 static const int quantum = PAGE_SIZE;
@@ -552,6 +553,7 @@ static void cskull_cleanup(void) {
     unregister_cbus_driver(&driver);
     state.driver_registered = false;
   }
+  cblk_cleanup();
   ya_pipe_cleanup();
   cbus_release();    
 }
@@ -601,6 +603,10 @@ static int __init sample_init(void)
     goto out;
   }
   err = ya_pipe_init();
+  if (err) {
+    goto out;
+  }
+  err = cblk_init();
   if (err) {
     goto out;
   }
